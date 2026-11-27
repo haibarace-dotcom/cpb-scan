@@ -495,6 +495,10 @@ function save(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){toast(
 const API=window.__API||'';
 const SERVER=!!API||!!(typeof google!=='undefined'&&google.script&&google.script.run);
 let PASS=load('cpbcost_pass','');
+// ポータルの通行証（#sso=）。読んだら住所から消す。通行証で入った印（sso:…）は端末に保存しない
+const SSO_TICKET=(()=>{const t=API&&/[#&]sso=([^&]+)/.exec(location.hash);if(!t)return '';
+  try{history.replaceState(null,'',location.pathname+location.search)}catch(e){}return decodeURIComponent(t[1])})();
+const bySso=()=>String(PASS).startsWith('sso:');
 function gs(action,payload){
   if(API){
     return fetch(API,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({pass:PASS,action,payload:payload||{}})})
@@ -1574,7 +1578,7 @@ if(SERVER){
     $('#lgMsg').textContent='読み込み中…';
     try{
       const r=await gs(MOBILE?'mobileInit':'init');
-      save('cpbcost_pass',PASS);H=r.hist;setMaster(r.master);drawHist();opDatalist();
+      if(!bySso())save('cpbcost_pass',PASS);H=r.hist;setMaster(r.master);drawHist();opDatalist();
       if(MOBILE){
         const want=PRM.c&&H.find(x=>x.hid===PRM.c);
         if(want&&want.hid!==C.hid){await switchCase(want);toast('ok',`${fmtYmd(want.date)} の症例を開きました。「カメラで読む」で読み取れます。`)}
@@ -1585,12 +1589,17 @@ if(SERVER){
       const nd=H.filter(x=>stOf(x)==='draft'&&x.hid!==C.hid).length;
       if(nd)toast('warn',`入力中のままの症例が ${nd} 件あります。「症例一覧」タブで確認できます。`);
       $('#mLogin').classList.remove('on');modalOpen=false;scanIn.focus();setReady();lastSync=Date.now();
-    }catch(err){$('#lgMsg').textContent=err.message;if(err.auth){PASS='';save('cpbcost_pass','')}$('#lgPass').focus()}
+    }catch(err){$('#lgMsg').textContent=err.message;if(err.auth){if(!bySso())save('cpbcost_pass','');PASS=''}$('#lgPass').focus()}
   };
   $('#lgOk').addEventListener('click',()=>{PASS=$('#lgPass').value;tryLogin()});
   $('#lgPass').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing){PASS=$('#lgPass').value;tryLogin()}});
   modalOpen=true;$('#mLogin').classList.add('on');
-  if(PASS)tryLogin();else setTimeout(()=>$('#lgPass').focus(),50);
+  const start=()=>{if(PASS)tryLogin();else setTimeout(()=>$('#lgPass').focus(),50)};
+  if(SSO_TICKET){
+    $('#lgMsg').textContent='ポータルからログインしています…';
+    gs('sso',{ticket:SSO_TICKET}).then(r=>{PASS=r.pass;tryLogin()})
+      .catch(err=>{$('#lgMsg').textContent=err.message;start()});
+  }else start();
   // 他のPCで覚えたバーコードを取り込む（画面に戻ってきたとき、1分以上経っていれば）
   const sync=()=>{if(!PASS||modalOpen||Date.now()-lastSync<60000)return;lastSync=Date.now();
     gs('master').then(r=>{if(r.master.rev!==M.rev&&!modalOpen)setMaster(r.master)}).catch(()=>{})};
