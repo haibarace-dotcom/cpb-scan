@@ -175,6 +175,7 @@ table.m tr.det ul{margin:4px 0;padding-left:18px}
     <div class="mobonly" id="camBlock" style="margin-bottom:10px">
      <button class="btn pri bigbtn" id="camStart">📷 カメラで読む</button>
      <div class="camwrap"><video id="camVid" playsinline muted autoplay></video><div class="aim" id="camAim"></div><div class="camhit" id="camHit"></div></div>
+     <div class="row" id="camCtl" style="margin-top:8px"></div>
      <div class="row" style="margin-top:8px">
       <button class="btn" id="camStop" style="display:none;flex:1">カメラを止める</button>
       <button class="btn" id="camPhoto" style="flex:1">📸 写真で読む</button>
@@ -678,7 +679,7 @@ function setReady(){const r=document.activeElement===scanIn;scanBox.classList.to
 scanIn.addEventListener('focus',setReady);scanIn.addEventListener('blur',setReady);
 scanBox.addEventListener('click',e=>{if(!e.target.closest('select,button'))scanIn.focus()});
 scanIn.addEventListener('keydown',e=>{
-  if(e.key==='Enter'&&!e.isComposing){e.preventDefault();clearTimeout(autoT);const v=scanIn.value;scanIn.value='';if(v.trim())handleScan(v)}
+  if(e.key==='Enter'&&!e.isComposing){e.preventDefault();clearTimeout(autoT);inFirst=0;inPaste=false;const v=scanIn.value;scanIn.value='';if(v.trim())handleScan(v)}
 });
 /* Enter が来なくても読み取り完了とみなす（WIME などでリーダーの最後に Enter が付かないとき）。
    一気に入った（リーダー・貼り付け）うえで 0.3秒止まり、バーコードの形として読めるときだけ。人が手で打つ途中では確定しない */
@@ -1422,51 +1423,102 @@ $('#csNew').addEventListener('click',async()=>{if(await switchCase(null)){$('#mC
   toast('ok','新しい症例です。下の「症例情報」に手術日・術式を入れてから読み取ってください。')}});
 $('#csClose').addEventListener('click',()=>{$('#mCase').classList.remove('on');modalOpen=false});
 
-// --- カメラ（携帯）。Android の Chrome は端末の読み取り機能、それ以外は ZXing で読む
-const ZXING_URL='https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
-let camStream=null,camLoop=null,camBusy=false,lastCode='',lastCodeAt=0,detector=null,zxReader=null;
+// --- カメラ（携帯）。Android の Chrome は端末の読み取り機能、それ以外は ZXing-C++（WebAssembly）で読む
+const WASM_BASE='https://cdn.jsdelivr.net/npm/zxing-wasm@2.2.4/dist/';
+const ZXING_URL='https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';   // 上が読み込めないときの予備
+let camStream=null,camLoop=null,camRun=0,detector=null,wasmReady=false,zxReader=null;
 const camCanvas=document.createElement('canvas');
 async function getDecoder(){
   if('BarcodeDetector' in window&&!detector){
-    try{const fm=await BarcodeDetector.getSupportedFormats();if(fm.includes('code_128'))detector=new BarcodeDetector({formats:['code_128','data_matrix','ean_13','qr_code'].filter(f=>fm.includes(f))})}catch(e){detector=null}
+    try{const fm=await BarcodeDetector.getSupportedFormats();if(fm.includes('code_128'))detector=new BarcodeDetector({formats:['code_128','data_matrix','ean_13'].filter(f=>fm.includes(f))})}catch(e){detector=null}
   }
-  if(!detector&&!zxReader){
+  if(detector||wasmReady||zxReader)return;
+  try{
+    if(!window.ZXingWASM)await loadScript(WASM_BASE+'iife/reader/index.js');
+    await ZXingWASM.prepareZXingModule({overrides:{locateFile:(f,pre)=>f.endsWith('.wasm')?WASM_BASE+'reader/'+f:pre+f},fireImmediately:true});
+    wasmReady=true;
+  }catch(e){
     if(!window.ZXing)await loadScript(ZXING_URL);
     const hints=new Map();
     hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS,[ZXing.BarcodeFormat.CODE_128,ZXing.BarcodeFormat.DATA_MATRIX,ZXing.BarcodeFormat.EAN_13]);
-    hints.set(ZXing.DecodeHintType.TRY_HARDER,true);
-    hints.set(ZXing.DecodeHintType.ASSUME_GS1,true);
+    hints.set(ZXing.DecodeHintType.TRY_HARDER,true);hints.set(ZXing.DecodeHintType.ASSUME_GS1,true);
     zxReader=new ZXing.MultiFormatReader();zxReader.setHints(hints);
   }
 }
-/** canvas の中のバーコードを全部読む（文字列の配列） */
+/** canvas（Android の端末機能なら video でも可）の中のバーコードを全部読む。{text, 中央からの距離} の配列 */
 async function decodeCanvas(cv){
-  if(detector){try{return (await detector.detect(cv)).map(b=>b.rawValue).filter(Boolean)}catch(e){return []}}
-  const ctx=cv.getContext('2d',{willReadFrequently:true});
+  const W=cv.videoWidth||cv.width,Hh=cv.videoHeight||cv.height;
+  const dist=pts=>{const x=pts.reduce((a,q)=>a+q.x,0)/pts.length,y=pts.reduce((a,q)=>a+q.y,0)/pts.length;return Math.hypot(x/W-.5,y/Hh-.5)};
+  if(detector){try{return (await detector.detect(cv)).filter(b=>b.rawValue).map(b=>({text:b.rawValue,d:dist(b.cornerPoints)}))}catch(e){return []}}
+  if(wasmReady){
+    const img=cv.getContext('2d',{willReadFrequently:true}).getImageData(0,0,cv.width,cv.height);
+    const res=await ZXingWASM.readBarcodes(img,{formats:['Code128','DataMatrix','EAN-13'],tryHarder:true,tryRotate:true,tryDownscale:true,tryInvert:false,maxNumberOfSymbols:8,textMode:'Plain'});
+    return res.filter(r=>r.text).map(r=>{const q=r.position;return {text:r.text,d:dist([q.topLeft,q.topRight,q.bottomRight,q.bottomLeft])}});
+  }
   const tryOne=(c)=>{
     const w=c.width,h=c.height,d=c.getContext('2d',{willReadFrequently:true}).getImageData(0,0,w,h).data,lum=new Uint8ClampedArray(w*h);
     for(let i=0,j=0;i<lum.length;i++,j+=4)lum[i]=(d[j]*306+d[j+1]*601+d[j+2]*117)>>10;
-    try{const r=zxReader.decode(new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.RGBLuminanceSource(lum,w,h))));return r.getText()}catch(e){return null}
+    try{return zxReader.decode(new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.RGBLuminanceSource(lum,w,h)))).getText()}catch(e){return null}
   };
-  let t=tryOne(cv);
-  if(!t){ // 縦向きのラベル用に90度回して試す
-    const r=document.createElement('canvas');r.width=cv.height;r.height=cv.width;const rc=r.getContext('2d');
-    rc.translate(r.width,0);rc.rotate(Math.PI/2);rc.drawImage(cv,0,0);t=tryOne(r);
-  }
-  return t?[t]:[];
+  let x=tryOne(cv);
+  if(!x){const r=document.createElement('canvas');r.width=cv.height;r.height=cv.width;const rc=r.getContext('2d');rc.translate(r.width,0);rc.rotate(Math.PI/2);rc.drawImage(cv,0,0);x=tryOne(r)}
+  return x?[{text:x,d:0}]:[];
 }
-/** 読めた文字列を入力に回す。カメラに写り続けている同じバーコードは数えない（一度外れて1.5秒たてば、もう1本として数える） */
-function feedCodes(codes){
-  // 商品コード（01）を先に、ロットだけのバーコードを後に（ラベルが分かれている場合）
-  codes=[...new Set(codes)].sort((a,b)=>(/^(\]..)?01/.test(cleanRaw(b))?1:0)-(/^(\]..)?01/.test(cleanRaw(a))?1:0));
-  let n=0;
-  for(const c of codes){
-    const now=Date.now();if(c===lastCode&&now-lastCodeAt<1500){lastCodeAt=now;continue}
-    lastCode=c;lastCodeAt=now;n++;
-    try{navigator.vibrate&&navigator.vibrate(60)}catch(e){}
-    handleScan(c);
+/* 1回に写ったバーコードから「中央の1品目」を選ぶ。ラベルに同じ品のバーコードが何本あっても1本と数える。
+   同じ品は、いったん画面から外れて2.5秒たつまで数え直さない */
+const seen=new Map();
+function itemKey(r){const it=M.items.find(x=>x.gtins.includes(r.gtin));return it?it.id:r.gtin}
+function pickCode(found){
+  const list=found.map(f=>({f,r:interpret(f.text)})).filter(o=>o.r&&(o.r.kind==='gtin'||(o.r.kind==='gs1'&&(o.r.gtin||o.r.lot||o.r.exp))));
+  const reg=o=>M.items.some(x=>x.gtins.includes(o.r.gtin))?0:1;
+  const main=list.filter(o=>o.r.gtin).sort((a,b)=>reg(a)-reg(b)||(a.r.lot?0:1)-(b.r.lot?0:1)||a.f.d-b.f.d)[0];
+  const lotOnly=list.filter(o=>!o.r.gtin&&o.r.lot).sort((a,b)=>a.f.d-b.f.d)[0];
+  return {main,lotOnly};
+}
+function feedCodes(found){
+  const {main,lotOnly}=pickCode(found),now=Date.now();let n=0;
+  const buzz=()=>{try{navigator.vibrate&&navigator.vibrate(60)}catch(e){}};
+  const fillLot=(prev,r)=>{
+    const en=C.entries.find(e=>e.id===prev.entry);if(!en||en.lot||!r.lot)return false;
+    en.lot=r.lot;if(r.exp)en.exp=r.exp;prev.lot=r.lot;saveCase();render();flashRow(en.item);
+    const w=expWarn(en.exp);beep(w?'ng':'ok');buzz();
+    toast(w?'ng':'ok',`<b>${esc((itemById(en.item)||{}).name||'')}</b> に製造番号 <b>${esc(en.lot)}</b> を入れました`+(w?'<br><b>⚠ 使用期限切れです</b>':''));
+    return true;
+  };
+  if(main){
+    const k=itemKey(main.r),prev=seen.get(k);
+    if(prev&&now-prev.t<2500&&(!main.r.lot||!prev.lot||prev.lot===main.r.lot)){
+      prev.t=now;if(main.r.lot&&!prev.lot&&fillLot(prev,main.r))n++;
+      else if(!prev.lot&&lotOnly&&fillLot(prev,lotOnly.r))n++;
+    }else{
+      const before=lastEntryId;
+      handleScan(main.f.text);buzz();n++;
+      const cur={t:now,lot:main.r.lot||'',entry:lastEntryId!==before?lastEntryId:null};seen.set(k,cur);
+      if(!cur.lot&&lotOnly&&cur.entry){fillLot(cur,lotOnly.r)}
+    }
+  }else if(lotOnly){
+    // ロットだけのバーコード（商品コードが別のラベル）：直前に入れた品にロットが無いときだけ入れる
+    for(const v of seen.values()){if(v.entry===lastEntryId&&now-v.t<15000&&fillLot(v,lotOnly.r)){n++;break}}
   }
   return n;
+}
+/* ズーム・ライト（使える端末だけ表示）。近づけるとピントが合わない機種があるので、既定は2倍で少し離して読む */
+async function setupCamCtl(track){
+  const box=$('#camCtl');box.innerHTML='';
+  const caps=track.getCapabilities?track.getCapabilities():{};
+  if(caps.zoom&&caps.zoom.max>=1.5){
+    const zs=[1,2,3].filter(z=>z<=caps.zoom.max&&z>=(caps.zoom.min||1));
+    const set=async z=>{try{await track.applyConstraints({advanced:[{zoom:z}]});localStorage.setItem('cpbcost_zoom',z)}catch(e){}
+      box.querySelectorAll('button[data-z]').forEach(b=>b.classList.toggle('pri',+b.dataset.z===z))};
+    zs.forEach(z=>{const b=document.createElement('button');b.className='btn';b.dataset.z=z;b.textContent=z+'倍';b.style.flex='1';b.onclick=()=>set(z);box.appendChild(b)});
+    let want=2;try{want=+localStorage.getItem('cpbcost_zoom')||2}catch(e){}
+    await set(zs.includes(want)?want:zs[zs.length-1]);
+  }
+  if(caps.torch){
+    const b=document.createElement('button');b.className='btn';b.textContent='💡 ライト';b.style.flex='1';let on=false;
+    b.onclick=async()=>{on=!on;try{await track.applyConstraints({advanced:[{torch:on}]});b.classList.toggle('pri',on)}catch(e){on=false;b.textContent='ライトは使えません'}};
+    box.appendChild(b);
+  }
 }
 async function camStart(){
   try{audio()}catch(e){}
@@ -1475,29 +1527,42 @@ async function camStart(){
   $('#camMsg').textContent='カメラを起動しています…';
   try{await getDecoder()}catch(err){$('#camMsg').textContent=err.message;return}
   try{
-    camStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}},audio:false});
+    camStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:3840},height:{ideal:2160}},audio:false});
   }catch(err){
     $('#camMsg').innerHTML='<b>この画面ではカメラを直接使えませんでした。</b><br>「📸 写真で読む」を使ってください（バーコードに近づけて撮影）。';return;
   }
   const v=$('#camVid');v.srcObject=camStream;v.style.display='block';$('#camAim').style.display='block';
   $('#camStart').style.display='none';$('#camStop').style.display='';
-  try{const tr=camStream.getVideoTracks()[0];await tr.applyConstraints({advanced:[{focusMode:'continuous'}]})}catch(e){}
+  const tr=camStream.getVideoTracks()[0];
+  try{await tr.applyConstraints({advanced:[{focusMode:'continuous'}]})}catch(e){}
   try{await v.play()}catch(e){}
-  $('#camMsg').textContent='バーコードを枠の中に写してください。読めると「ピッ」と鳴ります。';
-  camLoop=setInterval(async()=>{
-    if(camBusy||modalOpen||!v.videoWidth)return;camBusy=true;
-    try{
-      // 枠のあたり（中央の横長）だけを切り出して読む
-      const vw=v.videoWidth,vh=v.videoHeight,cw=Math.round(vw*.9),ch=Math.round(vh*.45);
-      camCanvas.width=cw;camCanvas.height=ch;camCanvas.getContext('2d',{willReadFrequently:true}).drawImage(v,(vw-cw)/2,(vh-ch)/2,cw,ch,0,0,cw,ch);
-      feedCodes(await decodeCanvas(detector?v:camCanvas));
-    }finally{camBusy=false}
-  },detector?250:400);
+  await setupCamCtl(tr);
+  $('#camMsg').innerHTML='バーコードを枠に写してください。読めると「ピッ」と鳴ります。<br>ぼやけるときは<b>15〜20cmくらい離して</b>ください（近づけすぎるとピントが合いません）。';
+  const run=++camRun;
+  const tick=async()=>{
+    if(run!==camRun)return;
+    const now=Date.now();
+    if(modalOpen){for(const s of seen.values())s.t=now}
+    else if(v.videoWidth){
+      try{
+        // 画面に見えている中央の範囲を、元の解像度のまま切り出して読む（大きすぎるときだけ長辺2200pxに縮める）
+        const vw=v.videoWidth,vh=v.videoHeight,cw=Math.round(vw*.96),ch=Math.round(vh*.68);
+        const s=Math.min(1,2200/Math.max(cw,ch));
+        camCanvas.width=Math.round(cw*s);camCanvas.height=Math.round(ch*s);
+        camCanvas.getContext('2d',{willReadFrequently:true}).drawImage(v,(vw-cw)/2,(vh-ch)/2,cw,ch,0,0,camCanvas.width,camCanvas.height);
+        const found=await decodeCanvas(detector?v:camCanvas);
+        if(run===camRun&&!modalOpen)feedCodes(found);
+      }catch(e){}
+    }
+    if(run===camRun)camLoop=setTimeout(tick,detector?150:60);
+  };
+  tick();
 }
 function camStop(){
-  clearInterval(camLoop);camLoop=null;
+  camRun++;clearTimeout(camLoop);camLoop=null;
   if(camStream){camStream.getTracks().forEach(t=>t.stop());camStream=null}
   $('#camVid').style.display='none';$('#camAim').style.display='none';$('#camStart').style.display='';$('#camStop').style.display='none';
+  $('#camCtl').innerHTML='';
   if(!MOBILE){document.body.classList.remove('owncam');try{scanIn.focus()}catch(e){}}
 }
 $('#camStart').addEventListener('click',camStart);
@@ -1509,9 +1574,9 @@ $('#camFile').addEventListener('change',async e=>{
   try{
     await getDecoder();
     const img=await createImageBitmap(f);
-    const s=Math.min(1,2000/Math.max(img.width,img.height));
+    const s=Math.min(1,2600/Math.max(img.width,img.height));
     const cv=document.createElement('canvas');cv.width=Math.round(img.width*s);cv.height=Math.round(img.height*s);cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);
-    lastCode='';const n=feedCodes(await decodeCanvas(cv));
+    seen.clear();const n=feedCodes(await decodeCanvas(cv));
     $('#camMsg').textContent=n?'読み取りました。続けて撮影できます。':'バーコードが見つかりませんでした。バーコード1本が大きく写るように、近づけて撮り直してください。';
     if(!n)beep('ng');
   }catch(err){$('#camMsg').textContent='読み取れませんでした：'+err.message}
