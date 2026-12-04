@@ -234,7 +234,12 @@ table.m tr.det ul{margin:4px 0;padding-left:18px}
  <div class="card">
   <div class="row" style="justify-content:space-between">
    <h2 style="margin:0">症例一覧 <span class="tag" id="histCount"></span></h2>
-   <div class="row"><button class="btn" id="bHistReload">最新にする</button><button class="btn" id="bHistCsv">表示中をCSVで書き出し（1行＝1本）</button></div>
+   <div class="row"><button class="btn" id="bTrash">🗑 ごみ箱</button><button class="btn" id="bHistReload">最新にする</button><button class="btn" id="bHistCsv">表示中をCSVで書き出し（1行＝1本）</button></div>
+  </div>
+  <div id="trashBox" style="display:none;margin-top:10px;border:2px dashed var(--line);border-radius:10px;padding:10px">
+   <div class="row" style="justify-content:space-between"><b>🗑 ごみ箱</b><div class="row"><button class="btn sm ngb" id="bTrashEmpty">ごみ箱を空にする</button><button class="btn sm" id="bTrashClose">閉じる</button></div></div>
+   <p style="color:var(--sub);font-size:12px;margin:4px 0 8px">削除した症例は<b>7日間</b>ここに残ります。「元に戻す」で症例一覧に戻ります。7日を過ぎると自動で消えます。</p>
+   <table class="m"><thead><tr><th style="width:100px">手術日</th><th style="width:110px">患者様ID</th><th>術式・使用物品</th><th style="width:150px">削除した日時</th><th style="width:70px">残り</th><th style="width:100px"></th></tr></thead><tbody id="trashBody"></tbody></table>
   </div>
   <p style="color:var(--sub);font-size:12px;margin:6px 0 0">入力中の症例も自動で保存されてここに出ます<span class="localonly">（このパソコンのブラウザ内だけに保存）</span><span class="serveronly" style="display:none">（全PC共通）</span>。行をクリックすると使用物品と製造番号が見られます。</p>
   <div class="filters">
@@ -487,7 +492,8 @@ function seedMaster(){
 }
 
 /* ================= storage ================= */
-const K_MASTER='cpbcost_master_v1', K_CASE='cpbcost_case_v1', K_HIST='cpbcost_hist_v1';
+const K_MASTER='cpbcost_master_v1', K_CASE='cpbcost_case_v1', K_HIST='cpbcost_hist_v1', K_TRASH='cpbcost_trash_v1';
+const TRASH_DAYS=7;
 function load(k,def){try{const v=localStorage.getItem(k);return v?JSON.parse(v):def}catch(e){return def}}
 function save(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){toast('ng','保存できませんでした（ブラウザの保存領域が使えません）')}}
 /* Apps Script（ウェブアプリ）の中で開かれたときはサーバー版：マスタ・設定・履歴はスプレッドシートで全PC共有。
@@ -553,7 +559,7 @@ function flushSave(){
   if(!dirty||!caseHasContent(C))return saveSeq;
   const rec=makeRecord();dirty=false;saving=true;drawSaveSt();
   saveSeq=saveSeq.then(()=>SERVER?gs('saveCase',{rec}):null)
-    .then(r=>{const st=(r&&r.rec)||rec;putHist(st);saveHist();applyRemote(st,true);if(C.hid===st.hid&&st.sentAt&&!C.sentAt){C.sentAt=st.sentAt;C.sentTo=st.sentTo;C.status='sent';save(K_CASE,C)}
+    .then(r=>{const st=(r&&r.rec)||rec;if(st.deletedAt){saving=false;saveErr='';goneToTrash(st);return}putHist(st);saveHist();applyRemote(st,true);if(C.hid===st.hid&&st.sentAt&&!C.sentAt){C.sentAt=st.sentAt;C.sentTo=st.sentTo;C.status='sent';save(K_CASE,C)}
       lastSavedAt=Date.now();saveErr='';saving=false;drawSaveSt();drawHist()})
     .catch(err=>{dirty=true;saving=false;saveErr=err.message;drawSaveSt()});
   return saveSeq;
@@ -573,7 +579,44 @@ function applyRemote(rec,quiet){
   if(add.length){add.forEach(e=>flashRow(e.item));toast('ok',`<b>別の端末で読んだ ${add.length} 本</b>を取り込みました。`);beep('ok')}
   return add.length;
 }
-function putHist(rec){const i=H.findIndex(x=>x.hid===rec.hid);if(i>=0)H[i]=rec;else H.unshift(rec)}
+function putHist(rec){if(rec.deletedAt){H=H.filter(x=>x.hid!==rec.hid);return}const i=H.findIndex(x=>x.hid===rec.hid);if(i>=0)H[i]=rec;else H.unshift(rec)}
+/** 開いている症例が別の端末でごみ箱に移されていたとき：閉じて知らせる */
+function goneToTrash(rec){
+  putHist(rec);if(C.hid!==rec.hid){drawHist();return}
+  clearTimeout(saveTimer);saveTimer=null;dirty=false;lastSavedAt=0;C=newCase();saveLocalOnly();render();drawHist();
+  toast('warn',rec.purged?'<b>この症例は完全に削除されています</b><br>ごみ箱が空にされたため、保存しませんでした。':'<b>この症例はごみ箱に移されています</b><br>内容はごみ箱に残っています。戻すときは「症例一覧」→「ごみ箱」→「元に戻す」。');
+}
+/** 症例をごみ箱へ。rec を渡すと、直前の内容を保存してから移す */
+async function trashCase(hid,rec){
+  if(SERVER){
+    if(rec)await gs('saveCase',{rec});
+    await gs('deleteCase',{hid});
+  }else{
+    const h=rec||H.find(x=>x.hid===hid);
+    if(h)save(K_TRASH,[Object.assign({},h,{deletedAt:Date.now()}),...load(K_TRASH,[]).filter(x=>x.hid!==hid)]);
+  }
+  H=H.filter(x=>x.hid!==hid);saveHist();drawHist();if(trashOpen)loadTrash();
+}
+/* ---- ごみ箱の画面 */
+let trashOpen=false,TR=[];
+async function loadTrash(){
+  try{
+    if(SERVER){TR=(await gs('trash')).trash}
+    else{const lim=Date.now()-TRASH_DAYS*86400000;TR=load(K_TRASH,[]).filter(x=>x.deletedAt>=lim);save(K_TRASH,TR)}
+    drawTrash();
+  }catch(err){document.getElementById('trashBody').innerHTML=`<tr><td colspan="6" class="empty">ごみ箱を読み込めませんでした：${esc(err.message)}</td></tr>`}
+}
+function drawTrash(){
+  const b=document.getElementById('trashBody');
+  document.getElementById('bTrashEmpty').disabled=!TR.length;
+  if(!TR.length){b.innerHTML='<tr><td colspan="6" class="empty">ごみ箱は空です。</td></tr>';return}
+  b.innerHTML=TR.map(h=>{
+    const ls=histLines(h),left=Math.max(0,Math.ceil((h.deletedAt+TRASH_DAYS*86400000-Date.now())/86400000));
+    return `<tr data-h="${h.hid}"><td>${fmtYmd(h.date)}</td><td>${esc(h.pid)}</td><td>${esc(h.op)}<br><span style="color:var(--sub);font-size:12px">${h.entries.length}点　${esc(ls.slice(0,4).map(x=>x.it.spec||x.it.name).join('、'))}${ls.length>4?' ほか':''}${h.sentAt?'　（送信済み）':''}</span></td>
+      <td style="font-size:12.5px">${fmtDT(h.deletedAt)}</td><td style="font-size:12.5px">あと${left}日</td><td><button class="btn sm pri" data-act="restore">元に戻す</button></td></tr>`;
+  }).join('');
+}
+function setTrash(open){trashOpen=open;document.getElementById('trashBox').style.display=open?'':'none';if(open){document.getElementById('trashBody').innerHTML='<tr><td colspan="6" class="empty">読み込み中…</td></tr>';loadTrash()}}
 function drawSaveSt(){
   const el=document.getElementById('saveSt');if(!el)return;
   const lab={draft:'入力中',saved:'保存済',sent:'送信済'}[stOf(C)];
@@ -1213,12 +1256,11 @@ $('#bClear').addEventListener('click',async()=>{
     if(dirty&&!await saveNow())return;
     lastSavedAt=0;C=newCase();saveLocalOnly();render();toast('ok','閉じました。症例は「症例一覧」に残っています。');scanIn.focus();return;
   }
-  if(!confirm('この入力中の症例（読み取り記録・症例情報）を消しますか？\n症例一覧からも削除されます。'))return;
+  if(caseHasContent(C)&&!confirm('この入力中の症例をごみ箱に移しますか？\n（7日以内なら「症例一覧」のごみ箱から元に戻せます）'))return;
   clearTimeout(saveTimer);saveTimer=null;dirty=false;await saveSeq;
   const hid=C.hid;
-  try{if(SERVER&&H.some(x=>x.hid===hid))await gs('deleteCase',{hid})}catch(err){toast('ng','削除できませんでした：'+esc(err.message));return}
-  H=H.filter(x=>x.hid!==hid);saveHist();drawHist();
-  lastSavedAt=0;saveErr='';C=newCase();saveLocalOnly();render();toast('warn','消去しました。');scanIn.focus();
+  try{if(caseHasContent(C))await trashCase(hid,makeRecord())}catch(err){toast('ng','削除できませんでした：'+esc(err.message));return}
+  lastSavedAt=0;saveErr='';C=newCase();saveLocalOnly();render();toast('warn','ごみ箱に移しました。');scanIn.focus();
 });
 
 /* ================= history ================= */
@@ -1273,6 +1315,28 @@ function drawHist(){
     return r;
   }).join('');
 }
+$('#bTrash').addEventListener('click',()=>setTrash(!trashOpen));
+$('#bTrashClose').addEventListener('click',()=>setTrash(false));
+$('#bTrashEmpty').addEventListener('click',async()=>{
+  if(!TR.length)return;
+  if(!confirm(`ごみ箱の ${TR.length} 件を完全に削除します。\n元に戻せません。よろしいですか？`))return;
+  const hids=TR.map(x=>x.hid);
+  try{
+    if(SERVER){const r=await gs('emptyTrash',{hids});TR=r.trash}
+    else{save(K_TRASH,load(K_TRASH,[]).filter(x=>!hids.includes(x.hid)));TR=[]}
+    drawTrash();
+  }catch(err){alert('空にできませんでした：'+err.message)}
+});
+$('#trashBody').addEventListener('click',async e=>{
+  const b=e.target.closest('button[data-act=restore]');if(!b||b.disabled)return;
+  const hid=b.closest('tr').dataset.h,h=TR.find(x=>x.hid===hid);if(!h)return;b.disabled=true;
+  try{
+    let rec;
+    if(SERVER)rec=(await gs('restoreCase',{hid})).rec;
+    else{rec=Object.assign({},h);delete rec.deletedAt;rec.savedAt=Date.now();save(K_TRASH,load(K_TRASH,[]).filter(x=>x.hid!==hid))}
+    putHist(rec);saveHist();drawHist();await loadTrash();alert(`${fmtYmd(rec.date)} ${rec.pid||''} の症例を元に戻しました。`);
+  }catch(err){b.disabled=false;alert('元に戻せませんでした：'+err.message)}
+});
 ['#hPeriod','#hSt','#hFrom','#hTo'].forEach(s=>$(s).addEventListener('change',drawHist));
 $('#hQ').addEventListener('input',drawHist);
 $('#bHistReload').addEventListener('click',()=>{if(SERVER)gs('hist').then(r=>{H=r.hist;drawHist();toast('ok','最新の一覧にしました。')}).catch(err=>toast('ng',esc(err.message)));else drawHist()});
@@ -1281,8 +1345,8 @@ $('#histBody').addEventListener('click',async e=>{
   const b=e.target.closest('button');
   if(!b){openDet.has(hid)?openDet.delete(hid):openDet.add(hid);drawHist();return}
   if(b.dataset.act==='del'){if(hid===C.hid){alert('入力画面で開いている症例です。入力画面の「この症例を消す」を使ってください。');return}
-    if(confirm(`${fmtYmd(h.date)} ${h.pid} の症例を削除しますか？`+(stOf(h)==='sent'?'\n（送信済みの記録です）':'')+(SERVER?'\n（全PC共通の履歴から消えます）':''))){
-    (SERVER?gs('deleteCase',{hid}):Promise.resolve()).then(()=>{H=H.filter(x=>x.hid!==hid);saveHist();drawHist()}).catch(err=>alert('削除できませんでした：'+err.message))}}
+    if(confirm(`${fmtYmd(h.date)} ${h.pid} の症例をごみ箱に移しますか？`+(stOf(h)==='sent'?'\n（送信済みの記録です）':'')+'\n（7日以内なら「ごみ箱」から元に戻せます）')){
+    trashCase(hid).then(()=>toast('warn','ごみ箱に移しました。')).catch(err=>alert('削除できませんでした：'+err.message))}}
   if(b.dataset.act==='open'){
     // いま開いている症例は先に保存してから切り替える（消えない）
     if(dirty&&caseHasContent(C)){await flushSave();if(saveErr){alert('いま開いている症例を保存できなかったので、切り替えを中止しました：'+saveErr);return}}
@@ -1629,6 +1693,7 @@ setInterval(()=>{
   const known=H.find(x=>x.hid===C.hid);if(!known)return;
   gs('getCase',{hid:C.hid}).then(r=>{
     if(!r.rec||r.rec.hid!==C.hid)return;
+    if(r.rec.deletedAt){goneToTrash(r.rec);return}
     if((r.rec.savedAt||0)===(known.savedAt||0))return;
     putHist(r.rec);applyRemote(r.rec,false);
   }).catch(()=>{});
