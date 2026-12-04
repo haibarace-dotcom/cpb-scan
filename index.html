@@ -17,6 +17,16 @@ button{font:inherit;cursor:pointer}
 input,select,textarea{font:inherit}
 header.app{background:var(--navy);color:#fff;display:flex;align-items:center;gap:18px;padding:10px 18px;flex-wrap:wrap}
 header.app h1{font-size:17px;margin:0;font-weight:700;letter-spacing:.03em}
+header.app .pb-top{color:#fff;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.22);border-radius:8px;padding:5px 10px;font-size:13px;text-decoration:none;white-space:nowrap}
+.portal-back[hidden]{display:none!important}
+.pb-login{display:block;text-align:center;margin-top:12px;font-size:14px;color:#1f3a5f}
+#portalAsk{position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:16px}
+#portalAsk .pa-box{background:#fff;color:#1f2937;border-radius:10px;padding:18px;max-width:340px;width:100%;box-shadow:0 8px 30px rgba(0,0,0,.3)}
+#portalAsk p{margin:0 0 14px;font-size:14px;line-height:1.7}
+#portalAsk button{display:block;width:100%;box-sizing:border-box;padding:11px;border-radius:7px;font:inherit;font-size:14px;cursor:pointer}
+#portalAsk .pa-go{border:1px solid #b91c1c;background:#fff;color:#b91c1c;margin-bottom:8px}
+#portalAsk .pa-stay{border:1px solid #1f2937;background:#1f2937;color:#fff;font-weight:700}
+@media print{.portal-back,#portalAsk{display:none!important}}
 nav.tabs{display:flex;gap:4px;flex-wrap:wrap}
 nav.tabs button{background:transparent;border:1px solid rgba(255,255,255,.35);color:#fff;border-radius:999px;padding:5px 14px}
 nav.tabs button.on{background:#fff;color:var(--navy);font-weight:700}
@@ -156,6 +166,7 @@ table.m tr.det ul{margin:4px 0;padding-left:18px}
 </head>
 <body>
 <header class="app">
+  <a class="portal-back pb-top" href="https://script.google.com/macros/s/AKfycbzLujMJiWDfTE5v-6zfJZe8DAPyg7md1HNIuXDnxc_qIZ-3tSlpbHbbT7OwCmjwUhlWzg/exec" target="_top" rel="noopener" hidden>‹ ポータル</a>
   <h1>人工心肺コスト表　バーコード入力</h1>
   <nav class="tabs">
     <button data-pg="pgInput" class="on">入力</button>
@@ -404,6 +415,7 @@ table.m tr.det ul{margin:4px 0;padding-left:18px}
  <input class="t" id="lgPass" type="password" autocomplete="off">
  <div id="lgMsg" style="font-size:13px;color:var(--ng);min-height:20px;margin-top:6px"></div>
  <div class="row" style="justify-content:flex-end"><button class="btn pri" id="lgOk">開く</button></div>
+ <a class="portal-back pb-login" href="https://script.google.com/macros/s/AKfycbzLujMJiWDfTE5v-6zfJZe8DAPyg7md1HNIuXDnxc_qIZ-3tSlpbHbbT7OwCmjwUhlWzg/exec" target="_top" rel="noopener" hidden>‹ ポータルへ戻る</a>
 </div></div>
 
 <!-- 携帯で読む（PC側：QRコード） -->
@@ -631,6 +643,7 @@ function drawSaveSt(){
 }
 function stOf(h){return h.sentAt?'sent':(h.status||'saved')}
 window.addEventListener('beforeunload',e=>{
+  if(window.portalLeaving)return;
   if(dirty||saving||saveTimer||saveErr){if(dirty)flushSave();e.preventDefault();e.returnValue='';}
 });
 function saveHist(){if(!SERVER)save(K_HIST,H)}
@@ -1747,6 +1760,31 @@ if(!C.hid){C.hid=newHid();C.status=C.status||'draft';save(K_CASE,C)}
 render();drawHist();drawMaster();drawMailForm();opDatalist();drawSaveSt();
 if(!SERVER){scanIn.focus();setReady();if(caseHasContent(C)&&!H.some(x=>x.hid===C.hid)){dirty=true;flushSave()}}
 window.addEventListener('resize',()=>render());
+/* ---- ポータルへ戻る（GitHub の画面だけ）。保存していない入力は、保存を終えてから戻る ---- */
+const PORTAL_URL='https://script.google.com/macros/s/AKfycbzLujMJiWDfTE5v-6zfJZe8DAPyg7md1HNIuXDnxc_qIZ-3tSlpbHbbT7OwCmjwUhlWzg/exec';
+function portalGo(){window.portalLeaving=true;setTimeout(()=>{window.portalLeaving=false},5000);location.href=PORTAL_URL}
+function portalAsk(message,go){
+  const old=document.getElementById('portalAsk');if(old)old.remove();
+  const box=document.createElement('div');box.id='portalAsk';
+  box.innerHTML='<div class="pa-box"><p></p><button type="button" class="pa-go"></button><button type="button" class="pa-stay">この画面に残る</button></div>';
+  box.querySelector('p').textContent=message;
+  const g=box.querySelector('.pa-go');g.textContent=go.label;g.onclick=()=>{box.remove();go.run()};
+  box.querySelector('.pa-stay').onclick=()=>box.remove();
+  document.body.appendChild(box);
+}
+const portalWait=(p,ms)=>Promise.race([Promise.resolve(p).catch(()=>{}),new Promise(r=>setTimeout(r,ms))]);
+if(API){
+  document.querySelectorAll('.portal-back').forEach(a=>{
+    a.hidden=false;
+    a.addEventListener('click',async e=>{
+      e.preventDefault();
+      if(dirty||saveTimer)flushSave();
+      await portalWait(Promise.all([saveSeq,pushing]),8000);
+      if(dirty||saving||saveTimer||saveErr)portalAsk('この症例がまだ保存できていません。このまま戻ると、保存されていない入力が失われることがあります。',{label:'保存せずに戻る',run:portalGo});
+      else portalGo();
+    });
+  });
+}
 </script>
 </body>
 </html>
