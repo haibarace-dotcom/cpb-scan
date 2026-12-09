@@ -56,6 +56,9 @@ input.t,select.t,textarea.t{width:100%;border:1px solid var(--line);border-radiu
 .flash.on{display:block}.flash.ok{background:var(--okbg);color:#0f5a2c}.flash.warn{background:var(--warnbg);color:#7a3e00}.flash.ng{background:var(--ngbg);color:#8c1414}
 .flash b{font-size:14px}
 .flash .undo{float:right;margin-left:8px}
+.savepop{display:none;position:fixed;left:50%;top:45%;transform:translate(-50%,-50%);z-index:9999;width:max-content;max-width:86vw;padding:20px 30px;border-radius:14px;color:#fff;font-size:21px;font-weight:700;line-height:1.5;text-align:center;box-shadow:0 8px 30px rgba(0,0,0,.35);pointer-events:none}
+.savepop.on{display:block}.savepop.ok{background:#15803d}.savepop.ng{background:#b91c1c}
+@media print{.savepop{display:none!important}}
 
 /* log */
 .log{list-style:none;margin:0;padding:0;max-height:420px;overflow:auto}
@@ -1105,23 +1108,42 @@ async function archiveCase(rec,already){
   if(SERVER&&!already){const r=await gs('saveCase',{rec});rec=r.rec||rec}
   putHist(rec);saveHist();lastSavedAt=0;C=newCase();saveLocalOnly();render();drawHist();opDatalist();
 }
+/** 保存ボタンの結果は、画面のどこを見ていても分かるように中央にも出す */
+let popTimer=null;
+function savePop(kind,text){
+  let p=$('#savePop');
+  if(!p){p=document.createElement('div');p.id='savePop';p.setAttribute('role','status');document.body.appendChild(p)}
+  p.className='savepop on '+kind;p.textContent=text;
+  clearTimeout(popTimer);popTimer=setTimeout(()=>{p.className='savepop'},kind==='ok'?2000:5000);
+}
+/** 保存している間はボタンを「保存中…」にして、二度押しを防ぐ */
+async function whileSaving(btn,fn){
+  const label=btn.textContent,both=[$('#bSaveNow'),$('#bSave')];
+  both.forEach(b=>b.disabled=true);btn.textContent='保存中…';
+  try{await fn()}finally{both.forEach(b=>b.disabled=false);btn.textContent=label}
+}
 /** 「保存」：入力中→保存済にして、すぐ保存する（画面はそのまま） */
 async function saveNow(){
   if(!caseHasContent(C)){toast('warn','まだ何も入力されていません。');return false}
   if(C.status!=='sent'&&!C.sentAt)C.status='saved';
+  const hid=C.hid;
   dirty=true;await flushSave();
-  if(saveErr){toast('ng','保存できませんでした：'+esc(saveErr)+'<br>入力内容は画面に残っています。');return false}
+  if(saveErr){toast('ng','保存できませんでした：'+esc(saveErr)+'<br>入力内容は画面に残っています。');savePop('ng','保存できませんでした');return false}
+  if(C.hid!==hid)return false; // 別の端末でごみ箱に移されていた（知らせは goneToTrash が出す）
   return true;
 }
-$('#bSaveNow').addEventListener('click',async()=>{
-  if(await saveNow())toast('ok','保存しました。「症例一覧」タブでいつでも見られます。');scanIn.focus();
-});
-$('#bSave').addEventListener('click',async()=>{
-  if(!C.entries.length){toast('warn','まだ何も読んでいないので保存しませんでした。');return}
+$('#bSaveNow').addEventListener('click',e=>whileSaving(e.currentTarget,async()=>{
+  if(await saveNow()){toast('ok','保存しました。「症例一覧」タブでいつでも見られます。');savePop('ok','✓ 保存しました')}
+  scanIn.focus();
+}));
+$('#bSave').addEventListener('click',e=>{
+  if(!C.entries.length){toast('warn','まだ何も読んでいないので保存しませんでした。');savePop('ng','まだ何も読んでいません');return}
   if(!C.pid&&!confirm('患者様IDが空です。このまま保存しますか？'))return;
-  if(!await saveNow())return;
-  lastSavedAt=0;C=newCase();saveLocalOnly();render();opDatalist();
-  toast('ok','保存しました。次の症例を読めます。（保存した症例は「症例一覧」タブにあります）');scanIn.focus();
+  whileSaving(e.currentTarget,async()=>{
+    if(!await saveNow())return;
+    lastSavedAt=0;C=newCase();saveLocalOnly();render();opDatalist();
+    toast('ok','保存しました。次の症例を読めます。（保存した症例は「症例一覧」タブにあります）');savePop('ok','✓ 保存しました');scanIn.focus();
+  });
 });
 
 /* ================= mail ================= */
